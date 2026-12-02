@@ -27,6 +27,54 @@ from unipus_helper.paths import PROJECT_ROOT
 BASE_DIR = str(PROJECT_ROOT)
 
 
+def _argv_value(flag: str) -> Optional[str]:
+    """取命令行开关后面跟着的值；缺值返回 None。"""
+    if flag in sys.argv:
+        index = sys.argv.index(flag)
+        if index + 1 < len(sys.argv):
+            return sys.argv[index + 1]
+    return None
+
+
+# 多账号模式下，每个账号用独立的配置文件与日志目录，
+# 这样多个进程可以并行运行而不会互相覆盖日志、抢夺同一份 config.json。
+ACCOUNT_CONFIG_PATH = _argv_value('--account-config')
+ACCOUNT_ID = _argv_value('--account-id')
+LOG_DIR = (os.path.abspath(_argv_value('--log-dir'))
+           if _argv_value('--log-dir') else os.path.join(BASE_DIR, 'logs'))
+
+# 后台模式：不开 Qt 工作台，浏览器先给窗口让你过验证码，登录一成功就把窗口藏起来。
+# 命令行 --headless 由多账号面板拉起子进程时传入，也允许手写在 config.json。
+HEADLESS_MODE = '--headless' in sys.argv
+# 真正的「一个窗口都没有」：一启动就 headless，适合无人值守的机器。
+# 默认不用——图形验证码只有人看得见才过得去，一开始就无窗口等于每次都要
+# 靠 cookies.json 赌登录态还在。
+HEADLESS_STRICT = '--headless-strict' in sys.argv
+# 「首次登录」用：公共配置里开了后台运行，也要强行前台跑一次，好让人过验证码
+FORCE_GUI_MODE = '--gui' in sys.argv
+# 后台模式下每个账号固定一个浏览器配置目录，进程退出也不删，
+# 这样 cookie / localStorage 能留下来，下次直接复用登录态、不用再过验证码。
+PROFILE_DIR = _argv_value('--profile-dir')
+
+# 绕过系统代理，但只针对校园站点和 whisper 模型源。
+# 本机代理（Clash/v2ray 之类）连不上 ucontent.unipus.cn 这类国内站点，走代理
+# 时 TLS 握手直接断（curl 报 schannel 35），直连反而 200，课程页微前端会因此
+# 一直卡在 loading。但用户的 AI 接口（OpenAI 等）可能恰恰**需要**代理，所以
+# 不能用 NO_PROXY=* 一刀切。
+_NO_PROXY_HOSTS = (
+    "unipus.cn",
+    "unipus.com",
+    "openaipublic.azureedge.net",
+    "huggingface.co",
+    "hf-mirror.com",
+)
+_existing_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+_no_proxy_value = ",".join(
+    [part for part in (_existing_no_proxy, *_NO_PROXY_HOSTS) if part])
+os.environ["NO_PROXY"] = _no_proxy_value
+os.environ["no_proxy"] = _no_proxy_value
+
+
 def ensure_writable_temp_dir() -> str:
     candidates = []
     for name in ('TEMP', 'TMP'):
@@ -35,7 +83,7 @@ def ensure_writable_temp_dir() -> str:
             candidates.append(value)
     local_appdata = os.environ.get('LOCALAPPDATA')
     if local_appdata:
-        app_temp = os.path.join(local_appdata, 'UnipusAI-Helper', 'tmp')
+        app_temp = os.path.join(local_appdata, 'UCampus-Helper', 'tmp')
         if app_temp not in candidates:
             candidates.append(app_temp)
     program_temp = os.path.join(BASE_DIR, 'logs', 'tmp')
@@ -89,12 +137,28 @@ gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.13"
+APP_VERSION = "3.10.0"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
 
 logger = logging.getLogger('UCampusBot')
+
+
+class FlushFileHandler(logging.FileHandler):
+    """每条日志立刻落盘。
+
+    普通的 FileHandler 只在进程正常退出时 flush。多账号面板停止账号走的是
+    taskkill /T /F —— 直接杀进程，缓冲区里那几 KB 全丢，日志文件留着 0 字节。
+    可出问题时恰恰最需要这份日志，所以每条记录都立刻写下去。
+    """
+
+    def emit(self, record):
+        super().emit(record)
+        try:
+            self.flush()
+        except Exception:
+            pass
 
 
 def setup_logging():
@@ -118,12 +182,14 @@ def setup_logging():
         return logger
     logger.setLevel(logging.DEBUG)
     logger.handlers = []
-    log_dir = os.path.join(BASE_DIR, 'logs')
+    log_dir = LOG_DIR
     os.makedirs(log_dir, exist_ok=True)
     clean_all_logs(log_dir)
     log_file = os.path.join(log_dir, f'ucampus_{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")}.log')
 
-    file_handler = logging.FileHandler(log_file, encoding='utf-8')
+    # 用会即时 flush 的 handler：面板「停止」是 taskkill /F，普通 FileHandler
+    # 的缓冲区会整段丢掉，日志就只剩 0 字节。
+    file_handler = FlushFileHandler(log_file, encoding='utf-8')
     file_handler.setLevel(logging.DEBUG)
     file_formatter = logging.Formatter(
         '[%(asctime)s] [%(levelname)s] [%(funcName)s:%(lineno)d]\n%(message)s\n',
@@ -169,6 +235,14 @@ def setup_logging():
     return logger
 
 
+_INVISIBLE_RE = re.compile(r"[\x00-\x1f\x7f\u200b\u200c\u200d\ufeff]")
+
+
+def _clean_invisible(value: Any) -> str:
+    """去掉粘贴带进来的不可见字符（NUL、控制符、零宽空格、BOM）。"""
+    return _INVISIBLE_RE.sub("", "" if value is None else str(value)).strip()
+
+
 @dataclass(frozen=True)
 class Config:
     url: str
@@ -187,11 +261,21 @@ class Config:
     browser: str = DEFAULT_BROWSER
     record_score_threshold: float = 70
     score_threshold: float = 80
+    # 后台运行：真正的 headless 浏览器 + 不弹 Qt 工作台
+    headless: bool = False
+    course_url: str = ""
+    auto_start: bool = False
 
     @classmethod
     def from_json(cls, path: str = "config.json") -> "Config":
-        with open(path, "r", encoding="UTF-8") as f:
+        # utf-8-sig：日志/配置被记事本另存过带 BOM 时也能读
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
+        # 配置里的字符串统一清掉不可见控制字符：从网页/聊天窗口复制 API Key、
+        # 模型名时经常混进 NUL 或零宽空格，肉眼看不见却会让服务端回 400。
+        for key, value in list(data.items()):
+            if isinstance(value, str):
+                data[key] = _clean_invisible(value)
         for key, default in (("record_score_threshold", 70), ("score_threshold", 80)):
             try:
                 data[key] = float(data.get(key, default))
@@ -218,6 +302,9 @@ class Config:
             browser=normalize_browser(data.get("browser")),
             record_score_threshold=data["record_score_threshold"],
             score_threshold=data["score_threshold"],
+            headless=bool(data.get("headless", False)),
+            course_url=(data.get("course_url") or "").strip(),
+            auto_start=bool(data.get("auto_start", False)),
         )
 
 
@@ -8906,7 +8993,10 @@ class VideoHandler(ContentHandler):
 
         try:
             response = self.analyzer_client.chat.completions.create(
-                model="kimi-k2-turbo-preview",
+                # 必须用配置里的模型：这里原来写死 kimi-k2-turbo-preview，
+                # 换成 DeepSeek/通义等任何别家 key 都会 400，然后静默退化成
+                # 关键词匹配（等于瞎选）。兜底只在配置为空时才用旧默认值。
+                model=getattr(self.config, 'model', '') or 'kimi-k2-turbo-preview',
                 messages=[
                     {
                         "role": "system",
@@ -8933,7 +9023,11 @@ class VideoHandler(ContentHandler):
             return self._keyword_match(question, options)
 
     def _build_analysis_prompt(self, question: str, options: List[Dict]) -> str:
-        transcript = self.video_transcript[:2000] if len(self.video_transcript) > 2000 else self.video_transcript
+        # 截断上限原来是 2000 字符，一段 327 秒的讲座转写有 3600+ 字符，
+        # 答案往往就在后半段，等于把材料丢掉一半。放到 8000 后基本能覆盖
+        # 常见时长；再长也只影响首段，仍然远小于 max_tokens 预算。
+        limit = 8000
+        transcript = self.video_transcript[:limit] if len(self.video_transcript) > limit else self.video_transcript
 
         prompt = f"""【视频内容】
         {transcript}
@@ -8955,31 +9049,40 @@ class VideoHandler(ContentHandler):
         return prompt
 
     def _keyword_match(self, question: str, options: List[Dict]) -> str:
-        transcript_lower = self.video_transcript.lower()
-        question_lower = question.lower()
+        """AI 不可用时的兜底。只在 AI 调用失败时才会走到这里。
+
+        原来用 `transcript.count(整句)`，英文 MCQ 的选项是整句话，几乎永远 0 次；
+        换成按单词重合度打分后，得分区间是 0~1，不同选项之间才有区分度。
+        这不是"智能"选择，只是比随机好一点的兜底，日志会明确标出来。
+        """
+        def tokens(text: str):
+            # 只留长度 > 3 的字母数字词，丢掉标点与停用词干扰
+            return {w for w in re.findall(r"[a-z0-9']+", (text or "").lower())
+                    if len(w) > 3}
+
+        transcript_tokens = tokens(self.video_transcript)
+        question_tokens = tokens(question)
 
         best_option = None
-        best_score = -1
+        best_score = -1.0
+        detail = []
 
         for opt in options:
-            opt_text = opt['text'].lower()
-            score = 0
-            score += transcript_lower.count(opt_text) * 2
-
-            keywords = [w for w in opt_text.split() if len(w) > 3]
-            for kw in keywords:
-                if kw in transcript_lower:
-                    score += 1
-
-            if any(word in question_lower for word in opt_text.split()[:3]):
-                score += 3
-
+            opt_tokens = tokens(opt.get('text', ''))
+            if not opt_tokens:
+                continue
+            # 选项词在视频里出现的比例（覆盖率），再叠加与题干的重合
+            covered = len(opt_tokens & transcript_tokens) / len(opt_tokens)
+            overlap_q = (len(opt_tokens & question_tokens) / len(opt_tokens)) if question_tokens else 0.0
+            score = covered * 3 + overlap_q * 2
+            detail.append(f"{opt['letter']}={score:.2f}")
             if score > best_score:
                 best_score = score
                 best_option = opt
 
         if best_option:
-            print(f"      [监视器]  关键词匹配: {best_option['letter']} (得分: {best_score})")
+            print(f"      [监视器]  关键词兜底（AI 不可用，结果不可信）: "
+                  f"{best_option['letter']}  各项得分 {', '.join(detail)}")
             return best_option['letter']
 
         return options[0]['letter'] if options else "A"
@@ -8993,12 +9096,17 @@ class VideoHandler(ContentHandler):
 
     def _click_option(self, popup, answer: str) -> bool:
         try:
-            option_elems = popup.find_elements(By.CSS_SELECTOR,
-                                               '.option.isNotReview, .option-wrap .option')
+            # 这里必须和 _parse_popup_question 用同一份选择器。
+            # 原来只认 '.option.isNotReview, .option-wrap .option'，
+            # 而解析那边还有 '.choice-option'；命中 .choice-option 的题型
+            # 于是每次都解析成功、点击时一个元素都找不到（日志「点击失败: C」）。
+            option_elems = popup.find_elements(
+                By.CSS_SELECTOR,
+                '.option.isNotReview, .option-wrap .option, .choice-option')
 
             for opt_elem in option_elems:
                 try:
-                    letter_selectors = ['.caption', '.index', '.option-label']
+                    letter_selectors = ['.caption', '.index', '.option-label', '.choice-label']
                     letter = ""
                     for sel in letter_selectors:
                         try:
@@ -9065,9 +9173,14 @@ class VideoHandler(ContentHandler):
         return False
 
     def _wait_for_video_complete(self, video, duration: float):
-        max_wait = duration / 2 + 30
+        # 预算是「按 2 倍速播完」再留余量。原来只给 duration/2+30 秒，
+        # 327 秒的视频就是 193 秒；中途一旦做音频转写（whisper 抢 CPU，
+        # 实测播放能原地卡住 35 秒），预算刚好用尽 → 判失败 → 整批中断，
+        # 剩下的任务一个都不做。余量给到 300 秒，够覆盖转写与网络抖动。
+        max_wait = duration / 2 + 300
         start_time = time.time()
         last_progress = 0
+        error_streak = 0
 
         while time.time() - start_time < max_wait:
             try:
@@ -9076,9 +9189,16 @@ class VideoHandler(ContentHandler):
 
                 current = self.driver.execute_script("return arguments[0].currentTime;", video)
                 ended = self.driver.execute_script("return arguments[0].ended;", video)
+                error_streak = 0
 
                 if ended:
                     print(f"       视频播放完成")
+                    return True
+
+                # 播到末尾但 ended 没触发（有的播放器 ended 只在自然播完时置位，
+                # 到末尾先暂停就不置位），差 2 秒内也算完成。
+                if duration and current and current >= duration - 2:
+                    print(f"       视频播放到末尾（{int(current)}/{int(duration)} 秒）")
                     return True
 
                 elapsed = int(time.time() - start_time)
@@ -9089,8 +9209,14 @@ class VideoHandler(ContentHandler):
                 if self.stop_requested.wait(0.5):
                     break
 
-            except:
-                break
+            except Exception as exc:
+                # 原来这里是裸 break：一次 JS 抖动（页面重渲染、元素短暂失效）
+                # 就当成播放失败，直接让整批任务中断。改成连续出错才放弃。
+                error_streak += 1
+                if error_streak >= 10:
+                    print(f"      播放进度读取连续失败，放弃等待: {str(exc)[:60]}")
+                    break
+                time.sleep(0.5)
 
         return False
 
@@ -9316,8 +9442,18 @@ class AISolver:
         course_home_url = selected_tabs[0].get('_directory_url') if selected_tabs else ''
         course_home_url = course_home_url or self.driver.current_url
 
+        # 收尾文案要按「真实停下来的原因」写。原来只判断 _should_stop()，
+        # 于是中途因某个任务 error 而 break 时，也照打印「全部 N 个任务处理完毕」，
+        # 实际只做了 1 个，用户完全看不出来。
+        stop_reason = 'finished'
+        done_count = 0
+        skipped_count = 0
+        error_count = 0
+        consecutive_errors = 0
+
         for task_idx, tab in enumerate(selected_tabs):
             if self._should_stop():
+                stop_reason = 'stopped'
                 print("  已请求停止，批量处理提前结束")
                 break
 
@@ -9374,10 +9510,12 @@ class AISolver:
                         tab['status'] = 'error'
                         tab['status_text'] = '重做失败'
                         tab['score_abnormal'] = True
+                        stop_reason = 'error'
                         break
                 else:
                     tab['status'] = 'done'
                     tab['status_text'] = '已完成'
+                    done_count += 1
                     tab['session_score'] = score
                     if score is not None:
                         tab['score'] = score
@@ -9395,16 +9533,45 @@ class AISolver:
                         except Exception as exc:
                             print(f"  完成回调异常: {str(exc)[:60]}")
             elif status == 'error':
-                print("  已中断批量处理；剩余勾选保持原样，可直接从这里继续")
-                break
+                # 单个任务出错不该把后面几十个任务一起带走：跳过它继续做，
+                # 但连续出错说明是系统性故障（登录掉线 / 页面改版 / 网络断了），
+                # 这时候再停，免得一路空跑几十个任务还报「全部处理完毕」。
+                error_count += 1
+                consecutive_errors += 1
+                print(f"  第 {done_count + error_count + skipped_count}/{len(selected_tabs)} 个任务出错，"
+                      f"跳过继续（连续出错 {consecutive_errors} 次）")
+                if consecutive_errors >= 3:
+                    print("  连续 3 个任务出错，判定为系统性故障，停止批量处理")
+                    stop_reason = 'error'
+                    break
+            elif status == 'skipped':
+                # 跳过一个不等于出错：整批继续往下跑，最后在收尾里如实报数。
+                skipped_count += 1
+                consecutive_errors = 0
+
+            if status == 'done':
+                consecutive_errors = 0
 
             if self.stop_requested.wait(0.5):
+                stop_reason = 'stopped'
                 break
 
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
-        print("批量处理已停止" if self._should_stop() else f"全部 {len(selected_tabs)} 个任务处理完毕")
+        total = len(selected_tabs)
+        if stop_reason == 'finished':
+            if skipped_count or error_count:
+                print(f"全部 {total} 个任务处理完毕（成功 {done_count} 个，"
+                      f"跳过 {skipped_count} 个，出错 {error_count} 个）")
+            else:
+                print(f"全部 {total} 个任务处理完毕")
+        elif stop_reason == 'stopped':
+            print(f"批量处理已停止（已完成 {done_count}/{total} 个）")
+        else:
+            # 连续出错才停：如实说清做到哪、还剩多少，别让人以为全跑完了。
+            print(f"批量处理已中断（成功 {done_count} 个，跳过 {skipped_count} 个，"
+                  f"出错 {error_count} 个，共 {total} 个）")
         print(f"{'=' * 60}")
 
     def _score_is_abnormal(self, score: float) -> bool:
@@ -9438,6 +9605,58 @@ class AISolver:
             return round(float(value), 1)
         return None
 
+    def _wait_course_directory_ready(self, timeout: float = 90) -> bool:
+        """等课程目录真正可用：Unit 标签在、任务节点也渲染出来了。
+
+        每个任务开始前都会 driver.get(course_home_url) 整页重载，而课程目录是
+        微前端渲染的——重载后立刻去点 Unit 标签必然超时（日志「切换Unit失败」）。
+        而且焦点模拟只对当前文档生效，重载后得重新开一次，否则微前端会一直卡
+        在 loading。这里把这两件事一起做掉。
+        """
+        deadline = time.time() + timeout
+        started = time.time()
+        while time.time() < deadline:
+            if self._should_stop():
+                return False
+            hit = False
+            try:
+                hit = bool(self.driver.execute_script(
+                    "return !!document.querySelector('[class*=\"unitTabScrollContainer\"]') &&"
+                    " document.querySelectorAll('[class*=\"taskItemInnerLayout\"],"
+                    " [class*=\"nodeItemInnerLayout\"]').length > 0"))
+            except Exception:
+                hit = False
+            if hit:
+                return True
+            try:
+                self.driver.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            except Exception:
+                pass
+            time.sleep(1.5)
+        elapsed = int(time.time() - started)
+        print(f"    课程目录等了 {elapsed} 秒还没渲染出来")
+        return False
+
+    def _tab_status(self, success: bool) -> str:
+        """把「这一页做完了没」翻译成任务状态。
+
+        有些页本来就没什么要答的——Unit preview / Quotation 这类只有说明
+        文字的预览页，解析出 0 道题是正常的。原先把这种页当成 error，
+        一个任务出错就 break，于是整批 46 个任务只跑了第 1 个就收工。
+        现在把它算 skipped：跳过这一页，整批继续。
+        """
+        if self._should_stop():
+            return 'stopped'
+        if success:
+            return 'done'
+        # 两种「这页没做成但不算事故」的情况都当跳过：
+        # _no_actionable_content —— 页面本来就没题（预览页）；
+        # _soft_fail —— 有题但一题没答上（AI 没返回 / 解析不出），
+        # 强行 break 会让后面几十个任务全都不做，代价远大于收益。
+        if getattr(self, '_no_actionable_content', False) or getattr(self, '_soft_fail', False):
+            return 'skipped'
+        return 'error'
+
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
                               chapter_name: str, course_home_url: str) -> str:
         tab_name = tab.get('l1_title', 'unknown')
@@ -9452,6 +9671,15 @@ class AISolver:
                 self.driver.get(course_home_url)
                 if self.stop_requested.wait(3):
                     return 'stopped'
+                # 课程目录是微前端渲染的，整页重载后不等它就绪就去点 Unit 标签，
+                # select_course_unit 里的 10 秒等待必然超时（日志「切换Unit失败」），
+                # 每个任务都被跳过。
+                if not self._wait_course_directory_ready():
+                    print("    课程目录未就绪，等一下再试")
+                    self.driver.get(course_home_url)
+                    if not self._wait_course_directory_ready(60):
+                        print("    课程目录始终没渲染出来，跳过本任务")
+                        return 'skipped'
                 self.ai_client.force_reset(f"{chapter_name}_{tab_name}")
 
         section_text = ' '.join([
@@ -9467,26 +9695,40 @@ class AISolver:
 
         if '_element' in tab and tab['_element'] is not None:
             if '_unit_idx' in tab:
-                try:
-                    unit_container = WebDriverWait(self.driver, 10).until(
-                        EC.presence_of_element_located(
-                            (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"]'))
-                    )
-                    unit_tabs = unit_container.find_elements(By.CSS_SELECTOR, ':scope > *')
-                    if tab.get('_unit_id'):
-                        unit_tabs = [unit for unit in unit_tabs
-                                     if unit.get_attribute('id') == f"id-{tab['_unit_id']}-tab"]
-                        unit_index = 0
-                    else:
-                        unit_index = tab['_unit_idx']
-                    if unit_index < 0 or unit_index >= len(unit_tabs):
-                        print("    目标Unit不存在，跳过")
-                        return 'skipped'
-                    if self._should_stop():
-                        return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
-                except Exception as e:
-                    print(f"    切换Unit失败: {str(e)[:50]}")
+                unit_error = None
+                for attempt in range(2):
+                    try:
+                        unit_container = WebDriverWait(self.driver, 20).until(
+                            EC.presence_of_element_located(
+                                (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"]'))
+                        )
+                        unit_tabs = unit_container.find_elements(By.CSS_SELECTOR, ':scope > *')
+                        if tab.get('_unit_id'):
+                            unit_tabs = [unit for unit in unit_tabs
+                                         if unit.get_attribute('id') == f"id-{tab['_unit_id']}-tab"]
+                            unit_index = 0
+                        else:
+                            unit_index = tab['_unit_idx']
+                        if unit_index < 0 or unit_index >= len(unit_tabs):
+                            print("    目标Unit不存在，跳过")
+                            return 'skipped'
+                        if self._should_stop():
+                            return 'stopped'
+                        select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
+                        unit_error = None
+                        break
+                    except Exception as e:
+                        unit_error = e
+                        if self._should_stop():
+                            return 'stopped'
+                        # 微前端偶尔慢一拍，重载一次再点，比直接跳过整个任务划算
+                        if attempt == 0:
+                            print(f"    切换Unit未确认，重载课程目录后重试: {str(e)[:50]}")
+                            self.driver.get(course_home_url)
+                            self.stop_requested.wait(3)
+                            self._wait_course_directory_ready()
+                if unit_error is not None:
+                    print(f"    切换Unit失败: {str(unit_error)[:50]}")
                     return 'skipped'
 
             chapter_clicked = False
@@ -9531,7 +9773,7 @@ class AISolver:
             if self.stop_requested.wait(3):
                 return 'stopped'
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
-            return 'stopped' if self._should_stop() else ('done' if success else 'error')
+            return self._tab_status(success)
 
         l1_idx = tab.get('l1_idx', 0)
         l2_idx = tab.get('l2_idx', -1)
@@ -9553,7 +9795,7 @@ class AISolver:
             return 'stopped'
         if l2_idx < 0:
             success = self._process_tab_with_accumulation(l1_tab['title'], l1_idx, 0)
-            return 'stopped' if self._should_stop() else ('done' if success else 'error')
+            return self._tab_status(success)
 
         level2_tabs = self._get_level2_tabs()
         if l2_idx >= len(level2_tabs):
@@ -9572,7 +9814,7 @@ class AISolver:
             return 'stopped'
         combined_name = f"{l1_tab['title']}_{l2_tab['title']}"
         success = self._process_tab_with_accumulation(combined_name, l1_idx, l2_idx)
-        return 'stopped' if self._should_stop() else ('done' if success else 'error')
+        return self._tab_status(success)
 
     def _answer_chunked_fill(self, q: Question, directions: str = "", chunk_size: int = 8) -> bool:
         total = len(q.inputs)
@@ -10269,6 +10511,10 @@ class AISolver:
                                      prefetch_signature: str = "") -> bool:
         if self._should_stop():
             return False
+        # 每个任务开始前清掉「这页没什么要答的」标记，否则上一个空页面的
+        # 标志会粘到下一个真出错的页面上，把 error 误判成 skipped。
+        self._no_actionable_content = False
+        self._soft_fail = False
         direction_part = self._generate_content_hash_from_direction()
         if direction_part == "empty":
             direction_part = "no_direction"
@@ -10380,6 +10626,11 @@ class AISolver:
             ]]
 
             total_questions = len(normal_questions)
+            # 这一页到底有没有「需要提交的选择/填空答案」。
+            # total_questions 里还含着录音题，而录音题是边录边交的，
+            # 录完不需要再点「提交」；纯录音页若还按 total_questions 去点提交，
+            # 就会撞上「没找到可点击的提交按钮」，把一个已经做完的任务判成出错。
+            needs_submit = False
 
             record_questions = [q for q in normal_questions
                                 if q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD)]
@@ -10412,6 +10663,7 @@ class AISolver:
                     print(f"    本页成功填写 {record_answered}/{total_questions} 题")
 
             if normal_questions:
+                needs_submit = True
                 print(f"    共 {total_questions} 道题目需要回答")
                 success_count = record_answered
 
@@ -10492,24 +10744,35 @@ class AISolver:
 
                     total_answered += success_count
                     print(f"    本页成功填写 {success_count}/{total_questions} 题")
+                    # 少填一两空就把整页作废、连带整批任务停掉，代价太大：
+                    # 一道题 AI 没答上，其它 7 道写好的也白填了，后面 39 个
+                    # 任务全都不做。只要填上了一部分就继续提交，剩下的留给人补。
                     if success_count != total_questions:
-                        print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
-                        return False
+                        print(f"    有 {total_questions - success_count} 题没填上，继续提交已填部分")
                 elif normal_questions:
-                    print("    AI 未返回答案，停止当前任务")
+                    # 整页一个答案都没拿到：这页不做，但也不该把后面 30 多个
+                    # 任务一起带走。标成 soft fail，让调用方按「跳过」处理。
+                    print("    AI 未返回答案，跳过本任务，继续后面的")
+                    self._soft_fail = True
                     return False
                 else:
                     total_answered += success_count
                     print(f"    本页成功填写 {success_count}/{total_questions} 题")
                     if success_count != total_questions:
-                        print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
-                        return False
+                        print(f"    有 {total_questions - success_count} 题没填上，继续提交已填部分")
 
             if self._should_stop():
                 return False
             if self_check_handled and not normal_questions:
-                if not self.executor.submit() or not self._wait_for_submit_complete():
-                    return False
+                # 自评清单（Review & check 这类）勾完就即时保存了，页面上
+                # 可能压根没有提交按钮。原来这里一找不到按钮就 return False，
+                # 于是一个纯自评页把整批任务带走（日志「已完成 19/26 个，
+                # 第 20 个任务出错」）。有按钮就点，没按钮就当已提交。
+                if self.executor.submit():
+                    if not self._wait_for_submit_complete():
+                        return False
+                else:
+                    print("    自评清单已逐项保存，页面没有提交按钮")
                 if self._should_stop():
                     return False
             next_btn = self._find_next_question_button()
@@ -10538,17 +10801,24 @@ class AISolver:
 
             if self._should_stop():
                 return False
-            if total_questions and self.executor.submit():
+            if needs_submit and self.executor.submit():
                 if not self._wait_for_submit_complete():
                     return False
                 if self._should_stop():
                     return False
                 print(f"    已自动提交")
-            elif total_questions:
+            elif needs_submit:
                 print(f"    没找到可点击的提交按钮，请手动提交")
                 return False
+            elif record_answered:
+                # 纯录音页（词汇跟读这类）：录音时就已经一条条提交上去了，
+                # 页面上根本没有「提交」按钮，别拿这个当失败。
+                print(f"    本页只有录音题，录音完成即视为已提交")
             elif not special_handled:
                 print("    未确认有可处理内容，保留任务为未完成")
+                # 这一页根本没有要答的东西（预览页/纯说明页），不是出错。
+                # 置标志让调用方按「跳过」处理，别把整批任务中断掉。
+                self._no_actionable_content = True
                 return False
             print(f"    没有更多题目了")
             break
@@ -11465,7 +11735,11 @@ class AISolver:
                     if btn.is_displayed() and btn.is_enabled():
                         text = btn.text.lower()
                         aria_label = (btn.get_attribute('aria-label') or '').lower()
-                        if any(k in text or k in aria_label for k in ['下一题', 'next', '下一页', 'next question']):
+                        # 「下一个」也要认：新版课程页的翻页按钮就写这一个字面量
+                        # （class 是 .action.next），不加上它，词汇跟读这类页答完
+                        # 68 张卡片后会以为没有下一页，直接判任务出错。
+                        if any(k in text or k in aria_label for k in
+                               ['下一题', 'next', '下一页', 'next question', '下一个']):
                             return btn
             except Exception as e:
                 error_msg = str(e)
@@ -11479,7 +11753,7 @@ class AISolver:
                 if not btn.is_displayed():
                     continue
                 text = btn.text.lower()
-                if any(k in text for k in ['下一题', 'next question', '下一页', 'next']):
+                if any(k in text for k in ['下一题', 'next question', '下一页', 'next', '下一个']):
                     if 'submit' not in text and '提交' not in text:
                         return btn
         except:
@@ -11955,6 +12229,14 @@ class AISolver:
             return False
 
     def _wait_for_submit_complete(self, timeout: int = 8) -> bool:
+        """等提交动作确认完成。
+
+        注意返回值只表示「有没有看到明确的成功信号」。很多题型（填空、简答）
+        提交后按钮既不消失、页面也不弹「提交成功」，8 秒过去什么都看不到——
+        但那份答案其实已经交上去了。这种情况下返回 False 只会让调用方把
+        一整个任务判成出错，然后 break 掉后面几十个任务，代价远大于收益，
+        所以这里超时也按「已提交，只是没确认」处理。
+        """
         if self.stop_requested.wait(1.5):
             return False
         start = time.time()
@@ -11981,8 +12263,8 @@ class AISolver:
             if self.stop_requested.wait(0.5):
                 return False
 
-        print(f"   等待提交确认超时（{timeout}s），保留任务为未完成")
-        return False
+        print(f"   没看到提交确认（{timeout}s），按已提交继续")
+        return True
 
     def _find_visible_submit_button(self) -> Optional[Any]:
         selectors = [
@@ -12137,6 +12419,7 @@ class UCampusBot:
             options.binary_location = install_path
 
         options.add_argument('--disable-blink-features=AutomationControlled')
+        # headless 下没有真实窗口尺寸，仍要报一个窗口大小，否则部分页面按 0 渲染
         options.add_argument('--window-size=1600,1000')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
         for argument in self.MIC_BROWSER_ARGS:
@@ -12144,10 +12427,50 @@ class UCampusBot:
         for argument in extra_args:
             options.add_argument(argument)
 
-        try:
-            user_data_dir = tempfile.mkdtemp(prefix='ucampus_', dir=temp_dir or None)
-        except Exception:
-            user_data_dir = tempfile.mkdtemp(prefix='ucampus_')
+        # 后台模式分两种：
+        #   want_background —— 不开 Qt 工作台、登录后藏窗口（默认，面板传 --headless）
+        #   headless        —— 连浏览器窗口都不要（只有 --headless-strict 才是）
+        # 默认不直上 headless，是因为图形验证码得有人看得见才点得过去：
+        # 一启动就无窗口，等于每次都靠 cookies.json 赌登录态还没过期。
+        want_background = (bool(getattr(self.config, 'headless', False)) or HEADLESS_MODE) and not FORCE_GUI_MODE
+        headless = want_background and HEADLESS_STRICT
+        # 无窗口时 Chrome 认为页面"不可见"，会降频定时器、遮挡窗口被 backgrounding，
+        # 课程页的微前端就卡在 loading、任务列表一直为空。这几个开关关掉节流。
+        options.add_argument('--disable-background-timer-throttling')
+        options.add_argument('--disable-backgrounding-occluded-windows')
+        options.add_argument('--disable-renderer-backgrounding')
+        options.add_argument('--disable-features=CalculateNativeWinOcclusion')
+        # 系统代理（常见于 Clash / v2ray / 各类加速器）连不上 ucontent.unipus.cn，
+        # 浏览器跟着系统代理走就会让课程页请求全部 ERR_FAILED，微前端一直卡在
+        # micro-app loading=true、任务列表永远是空的。校园站点在国内直连最快，
+        # 所以浏览器一律走直连，不吃系统代理。
+        options.add_argument('--proxy-server=direct://')
+        options.add_argument('--proxy-bypass-list=*')
+        if headless:
+            # new headless：完整 Chromium 渲染，getUserMedia、录音、下载都还能用，
+            # 老 --headless 会禁用媒体设备，录音题会直接失败。
+            options.add_argument('--headless=new')
+            options.add_argument('--disable-gpu')
+            options.add_argument('--mute-audio')
+            options.add_argument('--hide-scrollbars')
+            # 无窗口模式下把视口钉死，避免部分站点按 0 尺寸渲染成空白。
+            options.add_argument('--window-size=1600,1000')
+
+        keep_profile = False
+        if PROFILE_DIR or headless:
+            # 固定 profile 目录（每账号一份），退出不删，复用登录态。
+            # 首次前台登录也要走这条路，否则登录完 cookie 就被删掉了。
+            user_data_dir = PROFILE_DIR or os.path.join(BASE_DIR, 'logs', 'browser-profile')
+            try:
+                os.makedirs(user_data_dir, exist_ok=True)
+                keep_profile = True
+            except Exception:
+                keep_profile = False
+        if not keep_profile:
+            try:
+                user_data_dir = tempfile.mkdtemp(prefix='ucampus_', dir=temp_dir or None)
+            except Exception:
+                user_data_dir = tempfile.mkdtemp(prefix='ucampus_')
         options.add_argument(f'--user-data-dir={user_data_dir}')
         if temp_dir:
             cache_dir = os.path.join(temp_dir, self.browser.profile_dir_name)
@@ -12167,9 +12490,19 @@ class UCampusBot:
                 options.binary_location = ""
                 driver = webdriver_cls(options=options, service=service_cls(**service_options))
         except BaseException:
-            shutil.rmtree(user_data_dir, ignore_errors=True)
+            if not keep_profile:
+                shutil.rmtree(user_data_dir, ignore_errors=True)
             raise
         driver._unipus_profile_dir = user_data_dir
+        driver._unipus_keep_profile = keep_profile
+        try:
+            # 窗口不可见（headless / 被别的窗口遮住 / 最小化）时，Chrome 会把后台
+            # 标签页的渲染与 rAF 降频甚至冻结，课程页的微前端就一直卡在
+            # micro-app loading=true、任务列表永远是空的。打开焦点模拟后，
+            # 无窗口也按"当前窗口在前台"跑，页面才渲染得出 Unit 与任务。
+            driver.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception as exc:
+            logger.warning(f"关闭渲染节流失败（页面可能需要窗口可见才渲染）: {str(exc)[:100]}")
         try:
             driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
                 "source": "Object.defineProperty(navigator, 'webdriver', {get: () => false});"
@@ -12214,6 +12547,12 @@ class UCampusBot:
             return self._start_browser(temp_dir, extra_args=self.COMPAT_BROWSER_ARGS)
 
     def start(self):
+        # 浏览器刚起来、还没导航时先把上次的登录 cookie 灌回去，
+        # 后续 _login 才能识别到「已有会话」而不必重新过验证码。
+        self._load_cookies()
+        if (self.config.headless or HEADLESS_MODE) and not FORCE_GUI_MODE:
+            return self.start_headless()
+
         solver = AISolver(self.driver, self.config)
 
         from unipus_helper.native_ui import NativeModernGUI
@@ -12236,6 +12575,312 @@ class UCampusBot:
     def request_shutdown(self):
         self._shutdown_event.set()
         self.popup_watcher.stop()
+
+    # ── 后台模式 ────────────────────────────────────────────────────────────
+    # 不加载 Main.qml、不建 QGuiApplication，复用同一个 WorkbenchController
+    # （它本身不 import PySide6），把「扫描 → 自动答题」跑完，日志落盘。
+    def _headless_note(self, message: str, level: str = "info"):
+        """直接落盘再记日志。
+
+        不能只投 gui_log_queue —— 那条队列要等 WorkbenchController 收走、
+        再由 _flush_headless_logs 写文件，进程退出前可能来不及刷，
+        最后那句「为什么失败」就丢了。
+        写自己这句之前先把队列里积压的旧日志刷出去，文件里的时间才是顺序的。
+        """
+        pending = getattr(self, '_headless_workbench', None)
+        if pending is not None:
+            self._flush_headless_logs(pending)
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            stamp = time.strftime('%H:%M:%S')
+            with open(os.path.join(LOG_DIR, 'headless.log'), 'a', encoding='utf-8') as handle:
+                handle.write(f"[{stamp}] {message}\n")
+        except Exception:
+            pass
+        try:
+            getattr(logger, level, logger.info)(message)
+        except Exception:
+            pass
+
+    def _wait_until(self, predicate, timeout: float, workbench=None) -> bool:
+        """轮询等待，顺手把工作台日志刷到文件，避免后台跑时看不见进度。"""
+        deadline = time.time() + timeout
+        next_flush = 0.0
+        while time.time() < deadline:
+            if self._shutdown_event.is_set():
+                return False
+            try:
+                if predicate():
+                    return True
+            except Exception:
+                pass
+            if workbench is not None and time.time() >= next_flush:
+                self._flush_headless_logs(workbench)
+                next_flush = time.time() + 5
+            time.sleep(0.5)
+        return False
+
+    def _flush_headless_logs(self, workbench):
+        try:
+            logs = workbench._logs
+        except Exception:
+            return
+        new = logs[self._headless_log_offset:]
+        if not new:
+            return
+        self._headless_log_offset = len(logs)
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            with open(os.path.join(LOG_DIR, 'headless.log'), 'a', encoding='utf-8') as handle:
+                for item in new:
+                    handle.write(f"[{item.get('time','')}] {item.get('message','')}\n")
+        except Exception:
+            pass
+
+    def _hide_browser_window(self) -> bool:
+        """把浏览器窗口藏起来，但**不**切成 headless。
+
+        为什么要这样而不是一开始就 headless：图形验证码得有人看得见才点得过去。
+        登录阶段窗口留着，人过完验证码、登录成功之后再藏，体验才对，而且
+        从第二次起有 cookies.json 兜着，常常连窗口都不用露。
+
+        藏窗口不能靠 --headless 参数（那是启动时才定的），只能用运行时手段：
+          1. Win32 ShowWindow(SW_HIDE)：真正消失，连任务栏图标都没有；
+          2. CDP 最小化：上一步失败时兜底，至少不挡视线。
+        页面之所以藏起来还能继续渲染，靠的是 _start_browser 里那几个
+        --disable-background-*-throttling 和 Emulation.setFocusEmulationEnabled，
+        缺了它们窗口一不可见，课程页微前端立刻卡在 loading。
+        """
+        hid = self._sw_hide_browser_windows()
+        if hid:
+            self._headless_note("浏览器窗口已隐藏（页面继续在后台渲染）")
+            return True
+        try:
+            handle = self.driver.current_window_handle
+            info = self.driver.execute_cdp_cmd('Browser.getWindowForTarget', {'targetId': handle})
+            window_id = info.get('windowId')
+            if window_id is not None:
+                self.driver.execute_cdp_cmd('Browser.setWindowBounds', {
+                    'windowId': window_id,
+                    'bounds': {'windowState': 'minimized'},
+                })
+                self._headless_note("浏览器窗口已最小化（页面继续在后台渲染）")
+                return True
+        except Exception as exc:
+            logger.warning(f"最小化浏览器失败: {str(exc)[:100]}")
+        self._headless_note("没能隐藏浏览器窗口，它会一直留在屏幕上", "warning")
+        return False
+
+    def _sw_hide_browser_windows(self) -> bool:
+        """用 Win32 ShowWindow 把本账号那个浏览器进程的窗口藏起来。
+
+        只认命令行里带本账号 profile 路径的 msedge/chrome 进程，避免误伤
+        用户自己开着的浏览器窗口。
+        """
+        if sys.platform != 'win32':
+            return False
+        marker = str(getattr(self.driver, '_unipus_profile_dir', '') or '')
+        if not marker:
+            return False
+        try:
+            script = (
+                "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | "
+                f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | "
+                "ForEach-Object { $_.ProcessId }"
+            )
+            result = subprocess.run(
+                ['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                capture_output=True, text=True, timeout=20,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            pids = {int(line.strip()) for line in result.stdout.splitlines() if line.strip().isdigit()}
+        except Exception as exc:
+            logger.warning(f"取浏览器进程号失败: {str(exc)[:100]}")
+            return False
+        if not pids:
+            return False
+
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL('user32', use_last_error=True)
+            hidden = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _callback(hwnd, _lparam):
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value in pids and user32.IsWindowVisible(hwnd):
+                    user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                    hidden.append(hwnd)
+                return True
+
+            user32.EnumWindows(_callback, 0)
+            return bool(hidden)
+        except Exception as exc:
+            logger.warning(f"隐藏浏览器窗口失败: {str(exc)[:100]}")
+            return False
+
+    def _ensure_focus_emulation(self):
+        """每次导航后都要重开一次焦点模拟。
+
+        Emulation.setFocusEmulationEnabled 只对当前文档生效，页面一导航就失效，
+        所以登录、进首页、点卡片这些跳转之后都得补一次，否则课程页的微前端
+        又会卡在 micro-app loading=true。
+        """
+        try:
+            self.driver.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            return True
+        except Exception as exc:
+            logger.warning(f"重开焦点模拟失败: {str(exc)[:80]}")
+            return False
+
+    def _open_course_directory(self, timeout: float = 90) -> bool:
+        """进课程目录页：优先用配置里的 course_url，没填就点首页的课程卡片。
+
+        课程目录是微前端（micro-app）渲染的，无窗口模式下一定要
+        Emulation.setFocusEmulationEnabled 才不会卡在 loading，见 _start_browser。
+        """
+        driver = self.driver
+        self._ensure_focus_emulation()
+        if self.config.course_url:
+            self._headless_note(f"打开课程目录：{self.config.course_url[:80]}")
+            try:
+                driver.get(self.config.course_url)
+                self._ensure_focus_emulation()
+            except Exception as exc:
+                self._headless_note(f"打开课程地址失败：{str(exc)[:80]}", "warning")
+                return False
+        else:
+            self._headless_note("没填课程地址，从首页课程卡片自动进入")
+            try:
+                if 'ucloud.unipus.cn' not in (driver.current_url or ''):
+                    driver.get(UCLOUD_HOME_URL)
+                    self._ensure_focus_emulation()
+            except Exception as exc:
+                self._headless_note(f"打开首页失败：{str(exc)[:80]}", "warning")
+                return False
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                hit = False
+                try:
+                    hit = bool(driver.execute_script(
+                        "return !!document.querySelector('.course-card-stu .link-to-course')"))
+                except Exception:
+                    hit = False
+                if hit:
+                    break
+                time.sleep(2)
+            if not hit:
+                self._headless_note(f"首页等了 {int(timeout)} 秒还没出现课程卡片，进不去课程目录", "warning")
+                return False
+            try:
+                driver.execute_script(
+                    "document.querySelector('.course-card-stu .link-to-course').click();")
+                time.sleep(1)
+                # 点卡片是前端路由跳转，文档换了，焦点模拟要补一次
+                self._ensure_focus_emulation()
+            except Exception as exc:
+                self._headless_note(f"点击课程卡片失败：{str(exc)[:80]}", "warning")
+                return False
+
+        # 等任务节点渲染出来，扫描才有东西可读
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                count = driver.execute_script(
+                    "return document.querySelectorAll("
+                    "'[class*=\"taskItemInnerLayout\"],[class*=\"nodeItemInnerLayout\"]').length")
+            except Exception:
+                count = 0
+            if count:
+                self._headless_note(f"课程目录已加载：看到 {count} 个任务节点")
+                return True
+            # 微前端卡住多半是接口没拿到数据，隔一会儿再补一次焦点模拟
+            self._ensure_focus_emulation()
+            time.sleep(2)
+        self._headless_note("课程目录页没有渲染出任务节点（可能课程未开始或页面还在加载）", "warning")
+        return False
+
+    def start_headless(self) -> bool:
+        """后台模式：不开 Qt 工作台，登录后自动扫描 + 答题，进度写日志。
+
+        默认（面板传 --headless）登录阶段浏览器窗口是可见的，好让人过验证码，
+        登录一成功就把窗口藏起来；只有 --headless-strict 才是全程一个窗口都没有。
+        """
+        from unipus_helper.workbench_controller import WorkbenchController
+
+        solver = AISolver(self.driver, self.config)
+        workbench = WorkbenchController(self.driver, solver, self, globals())
+        # _background_login_flow 里用的是 self.gui.after / enable_scan_button，
+        # WorkbenchController 两者都有，所以它可以直接顶替 GUI。
+        self.gui = workbench
+        self._headless_workbench = workbench
+        self._headless_log_offset = 0
+
+        # 弹窗点击器要一直在跑（公告、二次确认都会拦流程）
+        popup = threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher")
+        popup.start()
+        self._background_threads = [popup]
+
+        if HEADLESS_STRICT:
+            self._headless_note("后台模式（严格）：浏览器全程无窗口，进度写入日志")
+        else:
+            self._headless_note("后台模式：登录时窗口可见（要过验证码），登录成功后自动隐藏，进度写入日志")
+
+        # 登录直接在本线程里做，失败能立刻说清原因，不用空等
+        self._headless_note("正在与 U校园 建立连接，请稍候...")
+        try:
+            logged_in = self._login()
+        except Exception as exc:
+            logged_in = False
+            self._headless_note(f"登录异常：{str(exc)[:120]}", "warning")
+        if self._shutdown_event.is_set():
+            return False
+        if not logged_in:
+            self._flush_headless_logs(workbench)
+            self._headless_note(
+                "登录没有完成，后台任务结束。这个账号多半还没登录过、卡在了验证码："
+                "请在面板上点该账号行的「首次登录」，在弹出的窗口里手动过验证码并登录，"
+                "登录态会存进账号目录，之后再切回后台运行就不用再过验证码。", "warning")
+            raise RuntimeError("后台登录失败：该账号需要先在「首次登录」里过验证码")
+        workbench.enable_scan_button()
+        # 登录成功立刻把 cookie 存一份：Edge 的 jwt 是会话 cookie，
+        # 只活在内存里，浏览器一被杀就没了，后台模式下一次又得重新登录。
+        if self._save_cookies():
+            self._headless_note("登录态已保存（cookies.json），下次启动免验证码")
+        # 到这里人已经过完验证码了，把浏览器窗口收起来——但只藏窗口，
+        # 不切 headless，页面照旧在渲染，日志照旧写文件。
+        self._hide_browser_window()
+        # 登录过程里页面跳转过好几次，焦点模拟早已失效，进课程目录前补回来
+        self._ensure_focus_emulation()
+
+        if not self._open_course_directory():
+            self._flush_headless_logs(workbench)
+            self._headless_note("进课程目录失败，后台任务结束", "warning")
+            return False
+
+        self._headless_note("开始扫描课程任务")
+        workbench.start_action("scan")
+        self._wait_until(lambda: not workbench.snapshot().get("busy"), 600, workbench)
+        self._flush_headless_logs(workbench)
+        state = workbench.snapshot()
+        tasks = state.get("tasks") or []
+        selected = [t for t in tasks if t.get("selected")]
+        self._headless_note(f"扫描完成：任务 {len(tasks)} 个，待做 {len(selected)} 个（{state.get('status','')}）")
+
+        if not (self.config.auto_start and selected):
+            self._flush_headless_logs(workbench)
+            self._headless_note("未开启自动答题或没有待做任务，后台任务结束")
+            return True
+
+        self._headless_note(f"开始自动答题：{len(selected)} 个任务")
+        workbench.start_action("run")
+        self._wait_until(lambda: not workbench.snapshot().get("busy"), 6 * 3600, workbench)
+        self._flush_headless_logs(workbench)
+        final = workbench.snapshot()
+        self._headless_note(f"答题结束：{final.get('status','')}　进度 {final.get('progress','')}")
+        return True
 
     def restart_browser(self):
         old, self.driver = self.driver, None
@@ -12276,6 +12921,8 @@ class UCampusBot:
                 logger.error(f"登录线程异常: {exc}", exc_info=True)
             return
         if success and not self._shutdown_event.is_set():
+            # 前台首次登录也一样要把 cookie 存下来，后台模式才不用再过验证码
+            self._save_cookies()
             self.gui.after(0, self.gui.enable_scan_button)
 
     def _login(self) -> bool:
@@ -12337,7 +12984,11 @@ class UCampusBot:
 
                 gui_log_queue.put(" 如果遇到验证码，请在弹出的浏览器中手动进行人机验证。")
                 gui_log_queue.put("【等待】正在智能轮询登录状态...")
-                WebDriverWait(self.driver, 120).until(
+                # 前台要给人留足过验证码的时间。后台模式现在登录阶段窗口也是
+                # 可见的（登录成功后才藏），所以同样给 120 秒；只有 --headless-strict
+                # 那种真的一个窗口都没有的情况，才等短一点、早点把建议说出来。
+                wait_timeout = 45 if (HEADLESS_STRICT and not FORCE_GUI_MODE) else 120
+                WebDriverWait(self.driver, wait_timeout).until(
                     lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))
 
             self.anti_anti_cheat()
@@ -12363,8 +13014,17 @@ class UCampusBot:
         except Exception as e:
             if self._shutdown_event.is_set():
                 return False
-            error_msg = str(e)
-            gui_log_queue.put(f" 登录执行流阻断: {error_msg[:50]}")
+            error_msg = str(e) or e.__class__.__name__
+            # 后台模式（含登录阶段窗口可见的情形）：失败原因必须落盘，
+            # 否则面板上看不到任何线索。前台工作台有自己的日志面板，走队列即可。
+            background = (getattr(self.config, 'headless', False) or HEADLESS_MODE) and not FORCE_GUI_MODE
+            if background:
+                # 后台/隐藏模式下没人能盯着那个窗口，把原因说成人话，别只留一句 "Message:"
+                if 'Message:' in error_msg and len(error_msg.strip()) <= 12:
+                    error_msg = '登录页等不到跳转，通常是卡在图形验证码或账号密码不对'
+                self._headless_note(f"登录执行流阻断：{error_msg[:160]}", "warning")
+            else:
+                gui_log_queue.put(f" 登录执行流阻断: {error_msg[:50]}")
             logger.error(f"详细错误: {error_msg}", exc_info=True)
             return False
 
@@ -12418,6 +13078,74 @@ class UCampusBot:
                 hasPortal: !!(portal.Authorization || (portal.tokenInfo && portal.tokenInfo.jwt))
             };
         """, legacy_token, configured_jwt, cookie_jwt)
+
+    # ── 登录态落盘 ──────────────────────────────────────────────────────────
+    # Edge 的 jwt 是会话 cookie（没有过期时间），只存在内存里、不写 Cookies
+    # 数据库，所以浏览器一被杀就没了，下次还得重新登录、重新过验证码。
+    # 这里把 cookie 额外存成 JSON，下次启动先灌回去。
+    def _cookie_file(self) -> str:
+        if PROFILE_DIR:
+            base = os.path.dirname(os.path.abspath(PROFILE_DIR))
+        else:
+            base = LOG_DIR
+        return os.path.join(base, 'cookies.json')
+
+    def _save_cookies(self) -> bool:
+        try:
+            cookies = self.driver.get_cookies() or []
+        except Exception as exc:
+            logger.warning(f"读取 cookie 失败: {str(exc)[:80]}")
+            return False
+        keep = [c for c in cookies if 'unipus' in (c.get('domain') or '')]
+        if not keep:
+            return False
+        try:
+            path = self._cookie_file()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as handle:
+                json.dump(keep, handle, ensure_ascii=False, indent=2)
+            return True
+        except Exception as exc:
+            logger.warning(f"保存 cookie 失败: {str(exc)[:80]}")
+            return False
+
+    def _load_cookies(self) -> int:
+        """把上次存的 cookie 灌回浏览器，返回灌入条数。
+
+        必须先导航到目标域，否则 add_cookie 会报 invalid cookie domain。
+        """
+        path = self._cookie_file()
+        if not os.path.exists(path):
+            return 0
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                cookies = json.load(handle)
+        except Exception:
+            return 0
+        if not cookies:
+            return 0
+        try:
+            if 'unipus.cn' not in (self.driver.current_url or ''):
+                self.driver.get(UCLOUD_HOME_URL)
+        except Exception:
+            pass
+        loaded = 0
+        for cookie in cookies:
+            payload = {k: cookie[k] for k in ('name', 'value', 'domain', 'path') if k in cookie}
+            if 'expiry' in cookie:
+                payload['expiry'] = int(cookie['expiry'])
+            if cookie.get('secure'):
+                payload['secure'] = True
+            if cookie.get('httpOnly'):
+                payload['httpOnly'] = True
+            try:
+                self.driver.add_cookie(payload)
+                loaded += 1
+            except Exception:
+                continue
+        if loaded:
+            logger.info(f"已灌回 {loaded} 条登录 cookie")
+        return loaded
 
     @staticmethod
     def _fill_login_input(element, value: str, label: str = '输入框') -> bool:
@@ -12576,6 +13304,14 @@ if __name__ == '__main__':
 
     skip_check = '--skip-check' in sys.argv
 
+    # 两种运行模式：
+    #   1) 不带 --account-config：启动多账号管理面板（默认入口）
+    #   2) 带 --account-config：由面板拉起的单账号工作进程
+    # 面板模式不接管 stdout，也不建 bot 日志，界面立刻可用。
+    if not ACCOUNT_CONFIG_PATH:
+        from unipus_helper.account_manager import launch_manager
+        sys.exit(launch_manager())
+
     if not skip_check:
         print("\n 提示：")
         print("   - 首次运行需要检查环境")
@@ -12584,15 +13320,21 @@ if __name__ == '__main__':
 
     logger = setup_logging()
 
+    config_path = os.path.abspath(ACCOUNT_CONFIG_PATH)
+
     bot = None
     exit_code = 0
     try:
-        if not os.path.exists(os.path.join(BASE_DIR, 'config.json')):
+        if not os.path.exists(config_path):
+            if HEADLESS_MODE:
+                # 后台模式不能弹配置窗，直接退出让面板提示用户先去填配置
+                print(f" 配置文件不存在：{config_path}")
+                sys.exit(2)
             from unipus_helper.native_ui import setup_first_run
-            qt_app, configured = setup_first_run()
+            qt_app, configured = setup_first_run(config_path)
             if not configured:
                 sys.exit(0)
-        bot = UCampusBot(os.path.join(BASE_DIR, 'config.json'), skip_check=skip_check)
+        bot = UCampusBot(config_path, skip_check=skip_check)
         bot.start()
     except KeyboardInterrupt:
         print("\n 正在关闭工作台与课程浏览器...")

@@ -25,3 +25,6 @@ output/
 /.tmp/
 pip-*/
 unipus-workbench-*/
+
+# 账号库（含各账号登录信息，不要提交）
+accounts/

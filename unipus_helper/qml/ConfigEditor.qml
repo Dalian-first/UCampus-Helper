@@ -5,7 +5,7 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: window
     objectName: "configWindow"
-    title: "UnipusAI-Helper 配置"
+    title: configEditor.accountLabel ? "UCampus helper 配置 · " + configEditor.accountLabel : "UCampus helper 配置"
     width: 820; height: 840
     minimumWidth: 600; minimumHeight: 520
     visible: true
@@ -18,6 +18,7 @@ ApplicationWindow {
     palette.highlightedText: "white"
     property string notice: ""
     property bool noticeOk: true
+    signal editorClosing()
 
     function saveSettings() {
         let values = {"token_full": tokenInput.text, "debug_mode": debugCheck.checked,
@@ -28,9 +29,13 @@ ApplicationWindow {
         }
         configEditor.save(values)
     }
+    onClosing: function(close) { window.editorClosing(); close.accepted = true }
     Connections {
         target: configEditor
-        function onSaved(message, ok) { window.notice = message; window.noticeOk = ok; if (ok && configEditor.firstRun) window.close() }
+        function onSaved(message, ok) {
+            window.notice = message; window.noticeOk = ok
+            if (ok && (configEditor.firstRun || configEditor.closeOnSave)) window.close()
+        }
     }
     Shortcut { sequence: StandardKey.Save; onActivated: window.saveSettings() }
     Shortcut { sequence: "Escape"; onActivated: window.close() }

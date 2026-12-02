@@ -10,11 +10,21 @@ from typing import Dict, Optional, Tuple
 DEFAULT_BROWSER = "edge"
 
 
-def quit_driver(driver):
-    driver.quit()
-    profile = getattr(driver, "_unipus_profile_dir", None)
-    if profile:
-        shutil.rmtree(profile, ignore_errors=True)
+def quit_driver(driver, keep_profile: bool = None):
+    """关掉浏览器。
+
+    keep_profile=None（默认）看 driver 上的 _unipus_keep_profile 标记：
+    每个账号固定 profile 的「后台模式」要留着登录态（cookie / localStorage），
+    否则每次启动都得重新登录、重新过验证码。
+    """
+    if keep_profile is None:
+        keep_profile = bool(getattr(driver, "_unipus_keep_profile", False))
+    try:
+        driver.quit()
+    finally:
+        profile = getattr(driver, "_unipus_profile_dir", None)
+        if profile and not keep_profile:
+            shutil.rmtree(profile, ignore_errors=True)
 
 
 @dataclass(frozen=True)

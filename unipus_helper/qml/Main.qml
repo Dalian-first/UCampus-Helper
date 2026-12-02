@@ -10,7 +10,7 @@ ApplicationWindow {
     width: Math.max(minimumWidth, Math.min(1280, Screen.desktopAvailableWidth - 64))
     height: Math.max(minimumHeight, Math.min(840, Screen.desktopAvailableHeight - 64))
     visible: true
-    title: "UnipusAI-Helper"
+    title: "UCampus helper"
     color: Theme.canvas
     palette.window: Theme.surface
     palette.windowText: Theme.ink
@@ -78,7 +78,7 @@ ApplicationWindow {
                     Layout.fillWidth: true; Layout.leftMargin: 4; Layout.topMargin: window.compactHeight ? 12 : 20
                     Layout.bottomMargin: window.compactHeight ? 24 : 32; spacing: 8
                     Image { source: "icons/app.svg"; sourceSize.width: 80; sourceSize.height: 80; Layout.preferredWidth: 32; Layout.preferredHeight: 32 }
-                    UiText { objectName: "projectName"; text: "UnipusAI-Helper"; font.pixelSize: window.width < 1100 ? 16 : 17; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                    UiText { objectName: "projectName"; text: "UCampus helper"; font.pixelSize: window.width < 1100 ? 16 : 17; font.weight: Font.DemiBold; Layout.fillWidth: true }
                 }
                 NavItem { objectName: "tasksPage"; Layout.fillWidth: true; text: "课程任务"; iconName: "list"; selected: window.currentPage === 0; onClicked: window.currentPage = 0 }
                 NavItem { objectName: "logsPage"; Layout.fillWidth: true; text: "运行日志"; iconName: "logs"; selected: window.currentPage === 1; onClicked: window.currentPage = 1 }
@@ -148,7 +148,7 @@ ApplicationWindow {
                     TextEdit {
                         objectName: "githubAddress"
                         Layout.fillWidth: true; Layout.minimumWidth: 0
-                        text: "github.com/YSJohnson/UnipusAI-Helper"
+                        text: "github.com/YSJohnson/UCampus-Helper"
                         readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
                         wrapMode: TextEdit.Wrap
                         font.family: Theme.fontFamily; font.pixelSize: 13; font.weight: Font.Normal

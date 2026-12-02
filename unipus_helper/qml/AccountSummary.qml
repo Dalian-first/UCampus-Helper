@@ -43,7 +43,7 @@ Rectangle {
                 }
                 UiText {
                     id: apiStatusText; objectName: "apiStatus"; text: identity.apiStatus
-                    font.pixelSize: 12; Layout.maximumWidth: 132
+                    font.pixelSize: 12; Layout.maximumWidth: 240; elide: Text.ElideRight
                     color: identity.apiOk ? "#45d579" : identity.apiFail ? Theme.error : Theme.muted
                     HoverHandler { id: apiHover }
                     ToolTip.visible: apiHover.hovered && apiStatusText.truncated

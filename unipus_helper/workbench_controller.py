@@ -13,6 +13,7 @@ import urllib.request
 from datetime import datetime
 from types import SimpleNamespace
 
+from . import api_probe
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
 from .task_grading import selectable_task
@@ -59,42 +60,23 @@ class WorkbenchController(CourseCatalogMixin):
         self._log_worker.start()
         threading.Thread(target=self._probe_api, daemon=True, name="workbench-api").start()
 
-    def _api_request(self, config):
-        base = str(getattr(config, "base_url", "") or "").rstrip("/")
-        payload = json.dumps({
-            "model": getattr(config, "model", "") or "",
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            base + "/chat/completions", data=payload, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + str(getattr(config, "api_key", "") or "")})
-        started = time.monotonic()
-        with urllib.request.urlopen(request, timeout=15) as response:
-            response.read(64)
-        return (time.monotonic() - started) * 1000
+    @staticmethod
+    def _error_detail(text):
+        """从接口返回的 JSON / 纯文本里挖出人话（保留给旧调用点）。"""
+        return api_probe._detail_from(text)
 
     def _probe_api(self):
         config = getattr(self.bot, "config", None)
-        base = str(getattr(config, "base_url", "") or "").strip()
-        key = str(getattr(config, "api_key", "") or "").strip()
-        if not base or not key:
-            status, ok, fail = "未配置 API", False, False
-        else:
-            probe = getattr(self, "_api_request", None)
-            try:
-                elapsed = probe(config) if probe else 0
-                status, ok, fail = "接口正常 · %.1f s" % (elapsed / 1000), True, False
-            except urllib.error.HTTPError as exc:
-                hidden = exc.code in (401, 403)
-                status, ok, fail = ("API Key 无效 · %d" % exc.code if hidden
-                                    else "接口异常 · %d" % exc.code), False, True
-            except Exception as exc:  # noqa: BLE001
-                status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
+        result = api_probe.probe(getattr(config, "base_url", ""),
+                                 getattr(config, "api_key", ""),
+                                 getattr(config, "model", ""))
+        status, ok, detail = result["status"], result["ok"], result["detail"]
+        fail = not ok and bool(str(getattr(config, "base_url", "") or "").strip())
         with self._lock:
             self._api_status, self._api_ok, self._api_fail = status, ok, fail
             self._add_log("模型接口检测：%s" % status, "success" if ok else "warning" if fail else "info")
+            if detail and not ok:
+                self._add_log("接口返回：%s" % detail, "warning")
 
     @staticmethod
     def after(ms, callback):

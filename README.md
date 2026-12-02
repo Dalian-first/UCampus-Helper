@@ -1,7 +1,7 @@
-# UnipusAI-Helper
+# UCampus helper
 
 <p align="center">
-  <img src="docs/images/1.png" alt="UnipusAI-Helper" width="900" />
+  <img src="docs/images/1.png" alt="UCampus helper" width="900" />
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">  
-  <img alt="Version" src="https://img.shields.io/badge/version-3.9.13-2561C7">
+  <img alt="Version" src="https://img.shields.io/badge/version-3.10.0-2561C7">
   <img alt="GUI" src="https://img.shields.io/badge/gui-Qt_Quick-2561C7">
   <img alt="Browser" src="https://img.shields.io/badge/browser-Selenium-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
@@ -25,6 +25,9 @@
 - **任务筛选**：默认选择未完成必修，支持搜索、状态筛选和排除不计分任务。
 - **断点续跑**：完成一项自动取消勾选，停止后保留剩余选择，方便继续处理。
 - **桌面工作台**：集中查看课程进度、任务列表和运行日志，内置配置编辑器。
+- **多账号管理**：一个面板管多个账号，账号各自一份 profile 与日志，可一键全部启动。
+- **后台运行**：不弹工作台；浏览器窗口只在登录阶段露出来过验证码，登录一成功就自动隐藏，
+  之后全程在后台跑，账号行上实时显示「第 N / M 个任务」「看视频 x / y 秒」和进度条。
 
 ---
 
@@ -33,7 +36,7 @@
 根目录保留主入口、配置、依赖清单与项目说明，辅助代码和资源按用途归类：
 
 ```text
-UnipusAI-Helper/
+UCampus-Helper/
 ├── UnipusAI_Helper.py          # 主程序入口
 ├── config.example.json        # 配置示例
 ├── requirements.txt           # Python 依赖
@@ -56,8 +59,8 @@ UnipusAI-Helper/
 ## 使用方法
 
 ```powershell
-git clone https://github.com/YSJohnson/UnipusAI-Helper.git
-cd UnipusAI-Helper
+git clone https://github.com/YSJohnson/UCampus-Helper.git
+cd UCampus-Helper
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe UnipusAI_Helper.py
@@ -87,8 +90,8 @@ brew install --cask microsoft-edge      # 默认后端；想用 Chrome 就改成
 .venv/bin/python UnipusAI_Helper.py      # 启动主程序
 ```
 
-也可以在访达里双击 `scripts/UnipusAI-Helper.command`。首次双击若提示「无法打开」，右键 →「打开」，
-或在终端补一下执行权限：`chmod +x scripts/UnipusAI-Helper.command`。
+也可以在访达里双击 `scripts/UCampus-Helper.command`。首次双击若提示「无法打开」，右键 →「打开」，
+或在终端补一下执行权限：`chmod +x scripts/UCampus-Helper.command`。
 
 原生工作台保留系统标题栏与窗口操作；Windows 使用系统边框，macOS 使用系统红绿灯。
 
@@ -136,12 +139,51 @@ brew install --cask microsoft-edge      # 默认后端；想用 Chrome 就改成
 | `tts_proxy` | 否 | `edge-tts` 需要走代理时填，例如 `http://127.0.0.1:7890`；离线 `sapi` 不需要 |
 | `screenshot` | 否 | 将题目截图发送给模型；图片口语题需开启并使用支持识图的模型，默认关闭 |
 | `browser` | 否 | 浏览器后端：`edge`（默认）/ `chrome`。环境检查、driver 启动与缓存目录都跟随这个值；Chrome 只做检测与提示，需自行安装 |
+| `headless` | 否 | 后台运行开关，默认 `true`。不弹工作台；浏览器窗口只在登录阶段可见，登录成功后自动隐藏 |
+| `course_url` | 否 | 课程目录页地址。留空则从首页课程卡片自动点进去；填了就直接开这个地址 |
+| `auto_start` | 否 | 后台扫描完自动开始答题，默认 `true`。关掉就只扫描、由面板上手动点开始 |
+
+### 多账号模式
+
+面板把账号存在 `accounts/` 下，一个账号一个目录：
+
+```text
+accounts/
+├── accounts.json             # 账号列表（只存 id / 名称 / 创建时间）
+├── shared.json               # 公共配置：模型、接口、阈值、后台开关
+└── acc-xxxx/
+    ├── config.json           # 该账号的完整配置（shared 合上账号密码）
+    ├── login.json            # 只存账号密码
+    ├── cookies.json          # 登录态快照，下次启动免验证码
+    └── profile/              # 该账号独占的浏览器配置目录
+```
+
+`config.json` / `login.json` / `shared.json` 里的密码和 API Key 都是**明文**——
+这份目录别往外发，也别把 `accounts/` 打进发布包（仓库 `.gitignore` 已排除）。
 
 
 
 ---
 
 ## 使用指南
+
+### 多账号面板
+
+双击 `UnipusAI-Helper.exe`（或 `启动.bat`）打开的是**多账号管理**面板，不是单账号工作台。
+
+1. 点「公共配置」填一次模型、接口和阈值，所有账号共用。
+2. 点「新增账号」填账号密码——**每个账号存一份自己的配置与 profile，互不干扰**。
+3. 勾上顶部「后台运行」，账号行会走后台模式（不弹工作台）。
+4. 第一次启动某账号，先点行里的「**首次登录**」：它会以前台方式跑一次，浏览器窗口会出来，
+   你手动过掉图形验证码并登录，登录态就存进该账号的 profile 与 `cookies.json`。
+5. 之后点「启动」就进后台模式：窗口只在登录阶段露一下，登录成功即自动隐藏，
+   账号行上实时显示进度（「第 3 / 26 个任务」、百分比、进度条）。
+6. 想看细节点行里的「**看日志**」，直接打开该账号的日志目录；`headless.log` 是后台模式的流水，
+   `ucampus_*.log` 是完整日志。
+
+> 后台模式的进度条读的是子进程写的 `headless.log`，所以只要日志在长，就说明它真的在跑。
+
+### 单账号工作台（前台）
 
 1. 配置好基础信息，启动主程序并等待环境检查完成。
 2. 程序会自动打开浏览器并执行登录流程。
@@ -199,6 +241,28 @@ U校园涉及的教材比较多，不同课程和题型的适配仍在完善中�
 
 <details>
 <summary><b>点击展开完整更新日志</b></summary>
+
+<details>
+<summary><b>v3.10.0（2026-12-02）</b>：后台运行、多账号面板、进度可视</summary>
+
+- **后台运行（默认）**：面板启动账号时不再弹 Qt 工作台。浏览器窗口在登录阶段可见——
+  图形验证码只有人看得见才过得去——登录一成功就把窗口隐藏（Win32 `ShowWindow`，失败退到
+  CDP 最小化），页面继续渲染、日志继续写文件。真需要一个窗口都没有的无人值守机器，
+  加 `--headless-strict` 一启动就 headless。
+- **隐藏窗口不降频**：藏起来的窗口被 Chrome 判定为不可见会降频 rAF 与定时器，课程页微前端
+  立刻卡在 `micro-app loading=true`。加了 `--disable-background-timer-throttling`、
+  `--disable-backgrounding-occluded-windows`、`--disable-renderer-backgrounding`、
+  `--disable-features=CalculateNativeWinOcclusion` 与 `Emulation.setFocusEmulationEnabled`。
+- **浏览器一律直连**：系统代理（Clash / v2ray 之类）连不上 `ucontent.unipus.cn`，浏览器跟着
+  系统代理走会让课程页请求全部 `ERR_FAILED`。改用 `--proxy-server=direct://`；Python 侧的
+  requests 只对 `unipus.cn` 等域名绕代理，不影响用户访问 OpenAI。
+- **进度可视**：面板账号行实时显示「第 N / M 个任务」「看视频 x / y 秒」、百分比与进度条，
+  数据来自子进程 `headless.log` 的增量解析；点「看日志」直接打开日志目录。
+- **多账号面板**：每账号独立 profile 与日志目录，行内可「首次登录」「改名」「启动」「删除」，
+  底部「启动配置好的账号」一键全部拉起。公共配置（模型 / 接口 / 阈值 / 后台开关）统一设置。
+- **小店推荐条**：面板顶部横向商品卡，点击在浏览器打开商品详情页。
+
+</details>
 
 <details>
 <summary><b>v3.9.13（2026-11-23）</b>：支持配置自动重做达标分（issue #67）</summary>
@@ -564,7 +628,7 @@ Windows 端除了配置编辑器多一个最小化按钮，其余行为与 v3.9.
 
 ## Star⭐ 对你有帮助欢迎点个Star
 
-[![Star History Chart](https://api.star-history.com/svg?repos=YSJohnson/UnipusAI-Helper&type=Date)](https://www.star-history.com/#YSJohnson/UnipusAI-Helper&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=YSJohnson/UCampus-Helper&type=Date)](https://www.star-history.com/#YSJohnson/UCampus-Helper&Date)
 
 ---
 
