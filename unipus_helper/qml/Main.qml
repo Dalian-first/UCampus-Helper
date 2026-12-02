@@ -148,7 +148,7 @@ ApplicationWindow {
                     TextEdit {
                         objectName: "githubAddress"
                         Layout.fillWidth: true; Layout.minimumWidth: 0
-                        text: "github.com/YSJohnson/UCampus-Helper"
+                        text: "github.com/Dalian-first/UCampus-Helper"
                         readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
                         wrapMode: TextEdit.Wrap
                         font.family: Theme.fontFamily; font.pixelSize: 13; font.weight: Font.Normal

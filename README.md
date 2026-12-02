@@ -1,4 +1,4 @@
-# UCampus helper
+﻿ UCampus helper
 
 <p align="center">
   <img src="docs/images/1.png" alt="UCampus helper" width="900" />
@@ -59,7 +59,7 @@ UCampus-Helper/
 ## 使用方法
 
 ```powershell
-git clone https://github.com/YSJohnson/UCampus-Helper.git
+git clone https://github.com/Dalian-first/UCampus-Helper.git
 cd UCampus-Helper
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -628,7 +628,7 @@ Windows 端除了配置编辑器多一个最小化按钮，其余行为与 v3.9.
 
 ## Star⭐ 对你有帮助欢迎点个Star
 
-[![Star History Chart](https://api.star-history.com/svg?repos=YSJohnson/UCampus-Helper&type=Date)](https://www.star-history.com/#YSJohnson/UCampus-Helper&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=Dalian-first/UCampus-Helper&type=Date)](https://www.star-history.com/#Dalian-first/UCampus-Helper&Date)
 
 ---
 
