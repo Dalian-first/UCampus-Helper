@@ -13,6 +13,7 @@ QML 的 XHR 走 Qt 网络栈，而 Qt 会继承系统代理。本机常见的 Cl
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -26,6 +27,12 @@ _ITEM_PREFIX = "https://dalilong.top/item/"
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+# 这个店铺的接口不快也不稳：实测同一台机器上冷连接要 16 秒，快的时候 0.6 秒，
+# 而且大约一半的请求直接吐 502（0.5 秒就返回）。所以重试次数给足——失败那几次
+# 很便宜（半秒），成功一次就够；原来 timeout=8 且只请求一次，广告栏经常是空的。
+_TIMEOUT = 25
+_RETRIES = 6
 
 
 def _as_float(value) -> float:
@@ -51,16 +58,28 @@ def fetch_promos(limit: int = 8) -> list[dict]:
     # 显式空 ProxyHandler：不吃系统代理。校园/店铺/图床都在国内，直连最快，
     # 而本机那个代理连不上它们（会 TLS 握手失败）。
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(
-        _API,
-        headers={
-            "User-Agent": _UA,
-            "Accept": "application/json, text/plain, */*",
-            "Referer": SHOP_HOME + "/",
-        },
-    )
-    with opener.open(request, timeout=8) as response:
-        payload = json.loads(response.read().decode("utf-8", "replace"))
+    payload = None
+    for attempt in range(_RETRIES):
+        request = urllib.request.Request(
+            _API,
+            headers={
+                "User-Agent": _UA,
+                "Accept": "application/json, text/plain, */*",
+                "Referer": SHOP_HOME + "/",
+                "Connection": "close",
+            },
+        )
+        try:
+            with opener.open(request, timeout=_TIMEOUT) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+            break
+        except Exception as exc:          # 超时 / 502 / 连接被重置都重试
+            if attempt + 1 < _RETRIES:
+                # 502 是半秒就回来的，只有真的超时才值得多等一会儿
+                time.sleep(0.4 if "502" not in str(exc) else 0.3)
+    if payload is None:
+        # 店铺挂了不该影响主功能，安静地不给广告就行
+        return []
 
     items = payload.get("data") or []
     if not isinstance(items, list):
